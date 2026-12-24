@@ -67,7 +67,7 @@ const DESCRIPTION = `Run JavaScript that calls your other tools and return only 
 - Top-level \`const\` and \`let\` values are kept for the session as JSON, and top-level functions as source. A later run can use them by name, so fetch once and filter again without re-reading.
 - Set \`background: true\` when the script may take over a minute, such as a build, a test suite or a wait. You get a task id at once, and the answer arrives as a background task's does. Work it runs can overlap yours, so don't edit the same files.
 - Filter before returning: slice lines, match a regex, count, pick fields. The return value and console.log lines are all that reaches your context, plus any images the nested calls returned, such as html_preview screenshots.
-- \`search("query")\` finds a tool and its exact path.
+- \`search({ query: "words" })\` finds a tool and its exact path.
 - Call html_render directly. A page rendered from a script never shows.
 - A chain: \`const hits = (await tools.Bash({ command: "rg -n -m2 'createUser' src" })).text.trim().split("\\n"); return Promise.all(hits.map(h => { const [f, n] = h.split(":"); return tools.Bash({ command: "sed -n " + Math.max(1, n - 5) + "," + (+n + 15) + "p " + f }).then(r => h + "\\n" + r.text) }))\`
 - A slice: \`const t = JSON.parse((await tools["mcp__t3-code__t3_thread_read"]({ threadId, limit: 30 })).text); return t.items.at(-1)?.text.slice(0, 3000)\``
@@ -85,6 +85,9 @@ type Loop = { inFlight: number; calls: number; streak: number; big: boolean; cha
 // The notice core answers with in place of an output too big for the model, which it saved to the file named here.
 const SPILL =
   /^(?:<persisted-output>\nOutput too large \([^)]*\)\. Full output saved to: |Error: result \([\d,]+ characters\) exceeds maximum allowed tokens\. Output has been saved to )(\S+?)\.?\n/
+
+// Bash ends its output with this line whenever the command changed directory. A script would parse it as data.
+const CWD_NOTE = /(?:^|\n)Shell cwd was reset to [^\n]*\n?$/
 
 type Block = { readonly type: string }
 const isImage = (block: unknown): block is Block =>
@@ -299,7 +302,8 @@ export const register: Register = on => {
           }
           if (ran.isError === true) failed += 1
           if (Array.isArray(ran.result)) images.push(...ran.result.filter(isImage))
-          const text = await unspill(ran.text ?? JSON.stringify(ran.result))
+          const shown = await unspill(ran.text ?? JSON.stringify(ran.result))
+          const text = name === 'Bash' ? shown.replace(CWD_NOTE, '') : shown
           outputs.push(text)
           return { text, isError: ran.isError === true, result: plain(ran.result) }
         },
@@ -308,10 +312,10 @@ export const register: Register = on => {
         .then(
           async result => {
             // Another run may have saved since this one started, so its values join what is there now.
-            const kept = nextNotebook((await $.state.get(NOTEBOOK)).value ?? {}, result.values)
-            if (kept.saved.length > 0) await $.state.set(NOTEBOOK, kept.notebook)
+            const kept = nextNotebook((await $.state.get(NOTEBOOK)).value ?? {}, result.values, result.helpers)
+            await $.state.set(NOTEBOOK, kept.notebook)
             const { value: before = {} } = await $.state.get(HELPERS)
-            await $.state.set(HELPERS, nextHelpers(before, result.helpers, kept.saved))
+            await $.state.set(HELPERS, nextHelpers(before, result.helpers, Object.keys(result.values)))
             const text = render(result, kept, outputs, failed, images.length, Math.min(images.length, maxImages))
             return { ok: result.ok, text }
           },

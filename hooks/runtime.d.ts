@@ -45,6 +45,7 @@ export declare const execute: (
 export declare const nextNotebook: (
   notebook: Notebook,
   saved: Readonly<Record<string, unknown>>,
+  helpers: Helpers,
 ) => {
   readonly notebook: Record<string, Json>
   readonly saved: ReadonlyArray<string>

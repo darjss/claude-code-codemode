@@ -281,15 +281,16 @@ const withNotebook = (
   return prefix.join(' ') + (prefix.length ? ' ' : '') + body
 }
 
-// Keeps what fits: each value under VALUE_BYTES, the newest first until NOTEBOOK_BYTES.
-export const nextNotebook = (notebook: Notebook, saved: Readonly<Record<string, unknown>>) => {
+// Keeps what fits: each value under VALUE_BYTES, the newest first until NOTEBOOK_BYTES. A name the run declared again
+// loses its older value even when the new one isn't kept, so no later run reads a stale one or declares a name twice.
+export const nextNotebook = (notebook: Notebook, saved: Readonly<Record<string, unknown>>, helpers: Helpers) => {
   const fresh = Object.entries(saved).flatMap(([name, value]) => {
     const json = JSON.stringify(value)
     return json === undefined ? [] : [{ name, json }]
   })
   const tooBig = fresh.filter(entry => entry.json.length > VALUE_BYTES).map(entry => entry.name)
   const kept = fresh.filter(entry => entry.json.length <= VALUE_BYTES)
-  const names = new Set(kept.map(entry => entry.name))
+  const names = new Set([...Object.keys(saved), ...Object.keys(helpers)])
   const older = Object.entries(notebook)
     .filter(([name]) => !names.has(name))
     .map(([name, value]) => ({ name, json: JSON.stringify(value) }))
