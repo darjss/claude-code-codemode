@@ -13,10 +13,12 @@ export type HostCall = (name: string, input: unknown) => Promise<HostResult>
 // The host's word on one call the program will reach: start it now, let later calls start early, or stop there.
 export type Speculate = (name: string, input: Json | undefined) => Promise<'start' | 'pass' | 'stop'>
 export type Notebook = Readonly<Record<string, Json>>
+export type Helpers = Readonly<Record<string, string>>
 
 const SAVE = '__cc_save'
 const VALUE_BYTES = 100_000
 const NOTEBOOK_BYTES = 1_000_000
+const HELPER_BYTES = 100_000
 // A call under one of these may never run, so it can't start early.
 const CONDITIONAL = new Set([
   'IfStatement',
@@ -188,18 +190,61 @@ const patternNames = (pattern: Pattern): string[] => {
   }
 }
 
-// Hands the program the notebook values it names, and saves its top-level declarations as it finishes.
-const withNotebook = (code: string, program: Program, notebook: Notebook) => {
-  const declared = program.body.flatMap(statement =>
+const isFunction = (node: AnyNode | null | undefined) =>
+  node?.type === 'ArrowFunctionExpression' || node?.type === 'FunctionExpression'
+
+// The top-level functions of a program, each as a statement that declares it again. JSON can't hold a function, so its
+// source is what carries over.
+const helpersOf = (code: string, program: Program): Helpers =>
+  Object.fromEntries(
+    program.body.flatMap((statement): Array<[string, string]> => {
+      if (statement.type === 'FunctionDeclaration')
+        return [[statement.id.name, `${code.slice(statement.start, statement.end)};`]]
+      if (statement.type !== 'VariableDeclaration') return []
+      return statement.declarations.flatMap((d): Array<[string, string]> =>
+        d.id.type === 'Identifier' && d.init && isFunction(d.init)
+          ? [[d.id.name, `const ${d.id.name} = ${code.slice(d.init.start, d.init.end)};`]]
+          : [],
+      )
+    }),
+  )
+
+const namesIn = (program: Program) => {
+  const names = new Set<string>()
+  simple(program, { Identifier: node => void names.add(node.name) })
+  return names
+}
+
+// Hands the program the notebook values and helper functions it names, and saves its top-level values as it finishes.
+const withNotebook = (
+  code: string,
+  program: Program,
+  notebook: Notebook,
+  helpers: Helpers,
+  ownHelpers: ReadonlySet<string>,
+) => {
+  const variables = program.body.flatMap(statement =>
     statement.type === 'VariableDeclaration'
       ? statement.declarations.flatMap(d => patternNames(d.id)).map(name => ({ name, end: statement.end }))
       : [],
   )
-  const used = new Set<string>()
-  simple(program, { Identifier: node => void used.add(node.name) })
-  const own = new Set(declared.map(d => d.name))
+  const own = new Set([...variables.map(d => d.name), ...ownHelpers])
+  const declared = variables.filter(d => !ownHelpers.has(d.name))
+  // A helper brings the values and helpers its own body names.
+  const used = namesIn(program)
+  const functions: string[] = []
+  for (const name of used) {
+    const source = own.has(name) || !Object.hasOwn(helpers, name) ? undefined : helpers[name]
+    const parsed = source === undefined ? undefined : parseProgram(source)
+    if (source === undefined || parsed === undefined) continue
+    functions.push(source)
+    for (const inner of namesIn(parsed)) used.add(inner)
+  }
   const given = Object.keys(notebook).filter(name => used.has(name) && !own.has(name))
-  const prefix = given.map(name => `const ${name} = JSON.parse(${JSON.stringify(JSON.stringify(notebook[name]))});`)
+  const prefix = [
+    ...given.map(name => `const ${name} = JSON.parse(${JSON.stringify(JSON.stringify(notebook[name]))});`),
+    ...functions,
+  ]
   if (declared.length === 0) return prefix.join(' ') + (prefix.length ? ' ' : '') + code
 
   const save = (at: number) =>
@@ -237,7 +282,7 @@ const withNotebook = (code: string, program: Program, notebook: Notebook) => {
 }
 
 // Keeps what fits: each value under VALUE_BYTES, the newest first until NOTEBOOK_BYTES.
-const nextNotebook = (notebook: Notebook, saved: Record<string, unknown>) => {
+export const nextNotebook = (notebook: Notebook, saved: Readonly<Record<string, unknown>>) => {
   const fresh = Object.entries(saved).flatMap(([name, value]) => {
     const json = JSON.stringify(value)
     return json === undefined ? [] : [{ name, json }]
@@ -258,6 +303,19 @@ const nextNotebook = (notebook: Notebook, saved: Record<string, unknown>) => {
   return { notebook: next, saved: kept.map(entry => entry.name), tooBig }
 }
 
+// Keeps the newest helpers until HELPER_BYTES. A name the run gave to a value stops being a helper.
+export const nextHelpers = (helpers: Helpers, fresh: Helpers, values: ReadonlyArray<string>) => {
+  const older = Object.entries(helpers).filter(([name]) => !Object.hasOwn(fresh, name) && !values.includes(name))
+  let bytes = 0
+  const next: Record<string, string> = {}
+  for (const [name, source] of [...Object.entries(fresh).reverse(), ...older]) {
+    bytes += source.length
+    if (bytes > HELPER_BYTES) break
+    next[name] = source
+  }
+  return next
+}
+
 const parseProgram = (code: string) => {
   try {
     return parse(code, {
@@ -275,9 +333,15 @@ export const execute = async (
   code: string,
   tools: ReadonlyArray<HostTool>,
   call: HostCall,
-  options: { readonly signal: AbortSignal; readonly notebook: Notebook; readonly speculate: Speculate },
+  options: {
+    readonly signal: AbortSignal
+    readonly notebook: Notebook
+    readonly helpers: Helpers
+    readonly speculate: Speculate
+  },
 ) => {
   const program = parseProgram(code)
+  const helpers = program ? helpersOf(code, program) : {}
   const planned = program ? plan(program) : []
   const verdicts = await Promise.all(planned.map(p => options.speculate(p.name, p.input)))
   const stop = verdicts.indexOf('stop')
@@ -302,7 +366,9 @@ export const execute = async (
   }
   const result = await Effect.runPromise(
     CodeMode.execute({
-      code: program ? withNotebook(code, program, options.notebook) : code,
+      code: program
+        ? withNotebook(code, program, options.notebook, options.helpers, new Set(Object.keys(helpers)))
+        : code,
       tools: {
         ...Object.fromEntries(
           tools.map(tool => [
@@ -330,14 +396,12 @@ export const execute = async (
     }),
     { signal: options.signal },
   )
-  const next = result.ok ? nextNotebook(options.notebook, saved) : undefined
   return {
     ...result,
     toolCalls: result.toolCalls.filter(c => c.name !== SAVE),
     early: used,
     unused: started - used,
-    notebook: next?.notebook,
-    saved: next?.saved ?? [],
-    tooBig: next?.tooBig ?? [],
+    values: result.ok ? saved : {},
+    helpers,
   }
 }

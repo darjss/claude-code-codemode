@@ -22,7 +22,8 @@ A script runs the whole chain in one turn and returns only the slice that answer
 ## What else it does
 
 - **Early starts.** Reads with literal arguments start before the script reaches them, so `await` after `await` still runs in parallel.
-- **A notebook.** Top-level values persist for the session, so a later run can filter the same data again without fetching it twice.
+- **A notebook.** Top-level values and functions persist for the session, so a later run can filter the same data again without fetching it twice.
+- **Background runs.** With `background: true` the call returns a task id at once, and Claude is woken with the answer when the script ends.
 - **Your permissions.** Nested calls go through Claude Code's own hooks and permission checks, one call at a time.
 - **Images.** Screenshots and other images from nested calls, such as `html_preview`, reach the model.
 - **Real errors.** A script that throws marks the call as an error.
@@ -77,7 +78,20 @@ Any other variable, a substitution, a redirect other than `2>&1` or `2>/dev/null
 
 ## Values that carry over
 
-When a run succeeds, its top-level `const` and `let` values that are JSON go into the session's `$.state`. A later run that names one gets it back, so the model can fetch once and filter again without re-reading. A value over 100 KB isn't saved, and the notebook keeps the newest values up to 1 MB. A run that fails saves nothing. This is a small version of OC++'s durable notebook: plain data only, and it's gone when the session ends.
+When a run succeeds, its top-level `const` and `let` values that are JSON go into the session's `$.state`. A later run that names one gets it back, so the model can fetch once and filter again without re-reading. A value over 100 KB isn't saved, and the notebook keeps the newest values up to 1 MB. A run that fails saves nothing. This is a small version of OC++'s durable notebook, and it's gone when the session ends.
+
+Top-level functions carry over too, as source, up to 100 KB. A later run that names one gets it back along with the saved values and functions its body names. A failed run still saves its functions.
+
+## Background runs
+
+A script that builds, tests or waits can take minutes, and a normal call holds the conversation until it ends. With `background: true` the call returns a task id at once.
+
+The mod backs each background run with one of Claude Code's own background Bash commands. It waits for the script to end, prints the answer and exits with 1 if the script failed. So a run behaves like any other background task: Claude is notified when it ends, `TaskStop` stops it, and hosts such as T3 Code show it as running.
+
+- Stopping a run takes up to 2 seconds, and a command it had already started may finish.
+- A run can last up to 2 hours.
+- Images from nested calls are left out.
+- A subagent can't start one, since it is usually gone before the run ends.
 
 ## When it helps
 
@@ -117,18 +131,19 @@ Its hooks:
 - `tool.call` on every other tool passes the call to `next` unchanged and returns what `next` gives back. It may append one line of `context` suggesting a script. That happens once per agent loop after an output over 10,000 characters, and on the third turn in a row with a single read-only call, up to 3 times per loop. It never changes, blocks or rewrites a call. Calls the mod makes itself pass straight through.
 - `tool.check` passes every check through unchanged. For checks the mod asks itself, it records whether core held the input read-only.
 
-Tools it runs: only the ones the model's script calls, through `$.tool.call`. Each nested call goes through Claude Code's hooks and permission prompts like a direct call. A script can call any tool the session has, including Bash, Agent and MCP tools, and every command or input comes from that script. The mod runs no fixed commands of its own. Before a run, it asks `$.tool.check` about each top-level call with literal arguments, which runs nothing. It starts a call early only if core holds it read-only and doesn't deny it. That covers Read, Grep, Glob, WebFetch and WebSearch, plus Bash lines that core or the rules in [Calls that start early](#calls-that-start-early) hold read-only.
+Tools it runs: only the ones the model's script calls, through `$.tool.call`. Each nested call goes through Claude Code's hooks and permission prompts like a direct call. A script can call any tool the session has, including Bash, Agent and MCP tools, and every command or input comes from that script. The mod runs one command of its own, for a background run: a Bash loop that waits for the run's answer in `~/.cache/cc-codemod`, prints it and deletes it. Before a run, it asks `$.tool.check` about each top-level call with literal arguments, which runs nothing. It starts a call early only if core holds it read-only and doesn't deny it. That covers Read, Grep, Glob, WebFetch and WebSearch, plus Bash lines that core or the rules in [Calls that start early](#calls-that-start-early) hold read-only.
 
 What it sends, and where:
 
 - The mod makes no network calls and sends nothing off the machine.
 - Nested tools send what they always send when the script calls them. WebFetch fetches its URL, and an MCP tool reaches its server.
-- Top-level JSON values a script declares are kept in the session's `$.state`: up to 100 KB per value and 1 MB in all, gone when the session ends.
+- Top-level JSON values a script declares are kept in the session's `$.state`: up to 100 KB per value and 1 MB in all, gone when the session ends. Top-level functions are kept there as source, up to 100 KB in all.
+- A background run's answer is written to a folder of its own under `~/.cache/cc-codemod` and deleted once the waiting command has printed it.
 - While a run is going, the status line shows its progress.
 
 What it reads from the machine:
 
-- `HOME`, through `$.env.get`. It uses it to expand `~` and `$HOME` in the Bash lines it checks for an early start, and to recognize repos under `~/dev` and `~/.t3/worktrees`. The value is never sent anywhere or shown to the model.
+- `HOME`, through `$.env.get`. It uses it to expand `~` and `$HOME` in the Bash lines it checks for an early start, and to recognize repos under `~/dev` and `~/.t3/worktrees`. Background runs keep their files under it. The value is never sent anywhere.
 - Files Claude Code saved for a nested call whose output was too big to show, through `$.fs.read`. It reads only the path core's own notice names, under `HOME` and in a `tool-results` folder, and hands the text to the script that made the call. Only what the script returns reaches the model.
 
 Reflective code: `register.ts` uses none. The bundled interpreter does. Effect, `@opencode/codemode` and acorn use getters, `Proxy` and `then` methods for their own APIs, such as Effect's pipeable and promise interop. The scripts the model writes run inside that interpreter, with no eval and no access to Node.
