@@ -1,5 +1,14 @@
 import type { Register, ToolCallArgs } from 'claude-code'
-import { callKey, execute, shellQuote, shellSegments, type Result, type Speculate } from './runtime.js'
+import {
+  callKey,
+  execute,
+  nextHelpers,
+  nextNotebook,
+  shellQuote,
+  shellSegments,
+  type Result,
+  type Speculate,
+} from './runtime.js'
 
 const SELF = 'mcp__cc-codemod__run'
 const RETURN_NUDGE = 8_000
@@ -9,6 +18,22 @@ const MAX_IMAGES = 20
 // direct call, so the same call made from a script returns an attachment id and shows nothing.
 const DIRECT_ONLY = /__html_render$/
 const NOTEBOOK = { plugin: 'cc-codemod', key: 'notebook' } as const
+const HELPERS = { plugin: 'cc-codemod', key: 'helpers' } as const
+// The longest a background run may take, which is also the longest Bash lets a background command run.
+const BACKGROUND_MS = 7_200_000
+const STOP_POLL_MS = 2_000
+// A background run is held open by a background command of Claude Code's own. That gives it a task id, a wake-up when it
+// ends and TaskStop, and shows it as running wherever the session is watched. The command waits for the run to write its
+// exit code, prints the answer and cleans up. Stopped first, it leaves a `stopped` file, which ends the run.
+const waiter = (dir: string) =>
+  [
+    `cd ${shellQuote([dir])} || exit 1`,
+    'trap "touch stopped; exit 143" TERM INT HUP',
+    'until [ -e code ]; do sleep 1; done',
+    'code=$(cat code); cat answer; rm -f answer code',
+    'cd / && rmdir ' + shellQuote([dir]),
+    'exit "$code"',
+  ].join('\n')
 // Tools whose every call is a read, so one with a computed argument doesn't stop later calls from starting early.
 const READS = new Set(['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch'])
 // A command that waits for something has to run in its place, after what came before it.
@@ -39,9 +64,10 @@ const DESCRIPTION = `Run JavaScript that calls your other tools and return only 
 - \`code\` is an async function body: top-level await and return work. The language is a JavaScript subset: no classes, imports, timers or fetch.
 - \`await tools.Bash({ command })\`, \`tools.Read({ file_path, offset, limit })\`, \`tools["mcp__server__tool"]({...})\` take the same arguments as the direct tools. Each resolves to \`{ text, isError, result }\`: \`text\` is what you would have read, but whole where a direct call gets a saved-to-file notice, \`result\` the tool's structured output. A failing call resolves with isError true; it does not throw.
 - Read-only calls with literal arguments at the top level start before the program reaches them, so sequential \`await\`s of independent reads run in parallel. Use \`Promise.all\` for calls built at run time.
-- Top-level \`const\` and \`let\` values are kept for the session as JSON. A later run can use them by name, so fetch once and filter again without re-reading.
+- Top-level \`const\` and \`let\` values are kept for the session as JSON, and top-level functions as source. A later run can use them by name, so fetch once and filter again without re-reading.
+- Set \`background: true\` when the script may take over a minute, such as a build, a test suite or a wait. You get a task id at once, and the answer arrives as a background task's does. Work it runs can overlap yours, so don't edit the same files.
 - Filter before returning: slice lines, match a regex, count, pick fields. The return value and console.log lines are all that reaches your context, plus any images the nested calls returned, such as html_preview screenshots.
-- \`search("query")\` finds a tool and its exact path.
+- \`search({ query: "words" })\` finds a tool and its exact path.
 - Call html_render directly. A page rendered from a script never shows.
 - A chain: \`const hits = (await tools.Bash({ command: "rg -n -m2 'createUser' src" })).text.trim().split("\\n"); return Promise.all(hits.map(h => { const [f, n] = h.split(":"); return tools.Bash({ command: "sed -n " + Math.max(1, n - 5) + "," + (+n + 15) + "p " + f }).then(r => h + "\\n" + r.text) }))\`
 - A slice: \`const t = JSON.parse((await tools["mcp__t3-code__t3_thread_read"]({ threadId, limit: 30 })).text); return t.items.at(-1)?.text.slice(0, 3000)\``
@@ -59,6 +85,9 @@ type Loop = { inFlight: number; calls: number; streak: number; big: boolean; cha
 // The notice core answers with in place of an output too big for the model, which it saved to the file named here.
 const SPILL =
   /^(?:<persisted-output>\nOutput too large \([^)]*\)\. Full output saved to: |Error: result \([\d,]+ characters\) exceeds maximum allowed tokens\. Output has been saved to )(\S+?)\.?\n/
+
+// Bash ends its output with this line whenever the command changed directory. A script would parse it as data.
+const CWD_NOTE = /(?:^|\n)Shell cwd was reset to [^\n]*\n?$/
 
 type Block = { readonly type: string }
 const isImage = (block: unknown): block is Block =>
@@ -78,10 +107,26 @@ const plain = (value: unknown) =>
 const passedThrough = (returned: string, outputs: ReadonlyArray<string>) =>
   outputs.some(t => t.length > RETURN_NUDGE / 2 && returned.includes(t.slice(t.length / 2 - 250, t.length / 2 + 250)))
 
-const render = (r: Result, outputs: ReadonlyArray<string>, failed: number, images: number) => {
+// What to do about a name the script used and nothing declared.
+const unknownName = (message: string) => {
+  const name = /Unknown identifier '([^']+)'/.exec(message)?.[1]
+  if (name === undefined) return ''
+  return name === 'globalThis'
+    ? ' There is no global object. Top-level values and functions carry over to later runs by themselves.'
+    : ` This run doesn't declare ${name}, and no earlier run saved it. A run that fails saves only its functions, and a value over 100 KB isn't saved.`
+}
+
+const render = (
+  r: Result,
+  kept: { readonly saved: ReadonlyArray<string>; readonly tooBig: ReadonlyArray<string> },
+  outputs: ReadonlyArray<string>,
+  failed: number,
+  images: number,
+  attached: number,
+) => {
   const out: string[] = []
   if (r.ok) out.push(typeof r.value === 'string' ? r.value : JSON.stringify(r.value, null, 1))
-  else out.push(`${r.error.kind}: ${r.error.message}`)
+  else out.push(`${r.error.kind}: ${r.error.message}${unknownName(r.error.message)}`)
   if (r.logs?.length) out.push(`<console>\n${r.logs.join('\n')}\n</console>`)
   if (r.ok && r.warnings?.length) out.push(`warnings: ${r.warnings.map(w => `${w.kind}: ${w.message}`).join('; ')}`)
   if (r.truncated) out.push('(output truncated at 100 KB)')
@@ -89,12 +134,12 @@ const render = (r: Result, outputs: ReadonlyArray<string>, failed: number, image
   const footer = [
     `${r.toolCalls.length} tool calls`,
     failed > 0 && `${failed} failed`,
-    images > 0 && `${Math.min(images, MAX_IMAGES)} images attached`,
-    images > MAX_IMAGES && `${images - MAX_IMAGES} images left out`,
+    attached > 0 && `${attached} images attached`,
+    images > attached && `${images - attached} images left out`,
     r.early > 0 && `${r.early} started early`,
     r.unused > 0 && `${r.unused} started early and unused`,
-    r.saved.length > 0 && `saved ${r.saved.join(', ')}`,
-    r.tooBig.length > 0 && `not saved, over 100 KB: ${r.tooBig.join(', ')}`,
+    kept.saved.length > 0 && `saved ${kept.saved.join(', ')}`,
+    kept.tooBig.length > 0 && `not saved, over 100 KB: ${kept.tooBig.join(', ')}`,
     text.length > RETURN_NUDGE &&
       passedThrough(text, outputs) &&
       `returned ${text.length} chars of raw tool output: slice or filter it in the script next time`,
@@ -153,7 +198,13 @@ export const register: Register = on => {
       description: DESCRIPTION,
       inputSchema: {
         type: 'object',
-        properties: { code: { type: 'string', description: 'JavaScript source, run as an async function body' } },
+        properties: {
+          code: { type: 'string', description: 'JavaScript source, run as an async function body' },
+          background: {
+            type: 'boolean',
+            description: 'Return a task id at once and run in the background, for a script that may take over a minute',
+          },
+        },
         required: ['code'],
       },
       isDeferred: false,
@@ -162,7 +213,7 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: /^mcp__cc-codemod__run$/ }, async ($, e, next) => {
-    const code = (e as { code?: unknown }).code
+    const { code, background } = e as { code?: unknown; background?: unknown }
     if (typeof code !== 'string' || code.trim() === '') return { deny: 'cc-codemod: pass JavaScript source as `code`.' }
 
     const listed = (await $.tool.list()).filter(t => t.name !== SELF)
@@ -226,55 +277,107 @@ export const register: Register = on => {
       return name === 'Bash' && typeof command === 'string' && (await bashReadOnly(command)) ? 'start' : 'stop'
     }
     const { value: notebook = {} } = await $.state.get(NOTEBOOK)
+    const { value: helpers = {} } = await $.state.get(HELPERS)
 
     let started = 0
     let done = 0
     let failed = 0
     const outputs: string[] = []
     const images: Block[] = []
-    return execute(
-      code,
-      tools,
-      async (name, input) => {
-        started += 1
-        $.ui.status(`codemode ${done}/${started} · ${name}`)
-        const args = typeof input === 'object' && input !== null ? input : {}
-        // The script's arguments are only known at run time. Core checks them against the tool's own schema.
-        const ran = await $.tool.call({ ...args, tool: name } as ToolCallArgs)
-        done += 1
-        $.ui.status(`codemode ${done}/${started} · ${name}`)
-        if (ran.deny !== undefined) {
-          failed += 1
-          return { text: ran.deny, isError: true, result: null }
-        }
-        if (ran.isError === true) failed += 1
-        if (Array.isArray(ran.result)) images.push(...ran.result.filter(isImage))
-        const text = await unspill(ran.text ?? JSON.stringify(ran.result))
-        outputs.push(text)
-        return { text, isError: ran.isError === true, result: plain(ran.result) }
-      },
-      { signal: next.signal, notebook, speculate },
-    )
-      .then(
-        async result => {
-          const text = render(result, outputs, failed, images.length)
-          // A deny is how a hook marks its answer an error, so a failed program reads as a failed call.
-          if (!result.ok) return { deny: text }
-          if (result.notebook) await $.state.set(NOTEBOOK, result.notebook)
-          return { result: images.length > 0 ? [{ type: 'text', text }, ...images.slice(0, MAX_IMAGES)] : text }
-        },
-        // An abort or an interpreter crash rejects, and fails the call the same way. An abort reads as Effect's fiber
-        // interruption, so it's named for what happened.
-        (error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error)
-          return {
-            deny:
-              next.signal.aborted || message.startsWith('All fibers interrupted')
-                ? `cc-codemod: run interrupted after ${done} of ${started} tool calls finished.`
-                : `cc-codemod: ${message}`,
+    const run = (signal: AbortSignal, maxImages: number) =>
+      execute(
+        code,
+        tools,
+        async (name, input) => {
+          started += 1
+          $.ui.status(`codemode ${done}/${started} · ${name}`)
+          const args = typeof input === 'object' && input !== null ? input : {}
+          // The script's arguments are only known at run time. Core checks them against the tool's own schema.
+          const ran = await $.tool.call({ ...args, tool: name } as ToolCallArgs)
+          done += 1
+          $.ui.status(`codemode ${done}/${started} · ${name}`)
+          if (ran.deny !== undefined) {
+            failed += 1
+            return { text: ran.deny, isError: true, result: null }
           }
+          if (ran.isError === true) failed += 1
+          if (Array.isArray(ran.result)) images.push(...ran.result.filter(isImage))
+          const shown = await unspill(ran.text ?? JSON.stringify(ran.result))
+          const text = name === 'Bash' ? shown.replace(CWD_NOTE, '') : shown
+          outputs.push(text)
+          return { text, isError: ran.isError === true, result: plain(ran.result) }
         },
+        { signal, notebook, helpers, speculate },
       )
-      .finally(() => $.ui.status(undefined))
+        .then(
+          async result => {
+            // Another run may have saved since this one started, so its values join what is there now.
+            const kept = nextNotebook((await $.state.get(NOTEBOOK)).value ?? {}, result.values, result.helpers)
+            await $.state.set(NOTEBOOK, kept.notebook)
+            const { value: before = {} } = await $.state.get(HELPERS)
+            await $.state.set(HELPERS, nextHelpers(before, result.helpers, Object.keys(result.values)))
+            const text = render(result, kept, outputs, failed, images.length, Math.min(images.length, maxImages))
+            return { ok: result.ok, text }
+          },
+          // An abort or an interpreter crash rejects, and fails the call the same way. An abort reads as Effect's fiber
+          // interruption, so it's named for what happened.
+          (error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error)
+            return {
+              ok: false,
+              text:
+                signal.aborted || message.startsWith('All fibers interrupted')
+                  ? `cc-codemod: run interrupted after ${done} of ${started} tool calls finished.`
+                  : `cc-codemod: ${message}`,
+            }
+          },
+        )
+        .finally(() => $.ui.status(undefined))
+
+    if (background !== true) {
+      const { ok, text } = await run(next.signal, MAX_IMAGES)
+      // A deny is how a hook marks its answer an error, so a failed program reads as a failed call.
+      if (!ok) return { deny: text }
+      return { result: images.length > 0 ? [{ type: 'text', text }, ...images.slice(0, MAX_IMAGES)] : text }
+    }
+
+    // A subagent is gone by the time a background run ends, and nobody would read the answer.
+    if (e.agentId !== undefined)
+      return { deny: 'cc-codemod: a subagent has no background runs. Run the script without `background`.' }
+    if (home === undefined) return { deny: 'cc-codemod: background runs need HOME to be set. Nothing ran.' }
+    const dir = `${home}/.cache/cc-codemod/${await $.clock.now()}-${Math.random().toString(36).slice(2, 8)}`
+    await $.fs.write(`${dir}/answer`, '')
+    const held = await $.tool.call({
+      tool: 'Bash',
+      command: waiter(dir),
+      description: 'Wait for a background codemod script',
+      run_in_background: true,
+      timeout: BACKGROUND_MS,
+    })
+    const task: unknown = held.result
+    const id =
+      typeof task === 'object' && task !== null && 'backgroundTaskId' in task ? task.backgroundTaskId : undefined
+    if (typeof id !== 'string') {
+      await $.fs.remove(`${dir}/answer`).catch(() => {})
+      return { deny: `cc-codemod: could not start a background task, so nothing ran. ${held.deny ?? held.text ?? ''}` }
+    }
+    const stop = new AbortController()
+    const poll = $.clock.every(STOP_POLL_MS, async () => {
+      if (await $.fs.exists(`${dir}/stopped`)) stop.abort()
+    })
+    // A timer outlives this call, so the run goes on after the answer below.
+    $.clock.after(0, async () => {
+      const { ok, text } = await run(stop.signal, 0).finally(() => poll.cancel())
+      if (stop.signal.aborted) {
+        await Promise.all(['answer', 'stopped'].map(name => $.fs.remove(`${dir}/${name}`).catch(() => {})))
+        await $.fs.remove(dir).catch(() => {})
+        return
+      }
+      await $.fs.write(`${dir}/answer`, `${text}\n`)
+      await $.fs.write(`${dir}/code`, ok ? '0' : '1')
+    })
+    return {
+      result: `Running in the background as task ${id}. You'll be notified when it ends, and its output file holds the answer. TaskStop with that id stops it before its next tool call.`,
+    }
   })
 }

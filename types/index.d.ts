@@ -5,6 +5,8 @@ declare module 'claude-code' {
     'cc-codemod': {
       /** Top-level declarations saved by earlier runs in this session, by name. */
       notebook: { [name: string]: Json }
+      /** Source of the top-level functions of earlier runs in this session, by name. */
+      helpers: { [name: string]: string }
     }
   }
 }
